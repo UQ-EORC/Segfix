@@ -38,6 +38,7 @@ import pytest
 
 pytest.importorskip("qtpy")
 from qtpy.QtCore import Qt  # noqa: E402
+from qtpy.QtTest import QTest  # noqa: E402
 from qtpy.QtWidgets import QApplication  # noqa: E402
 
 from segfix import scene_ui  # noqa: E402
@@ -164,3 +165,27 @@ def test_the_queue_says_what_it_is_for_until_something_is_loaded(table):
     widget.on_load_tree()
     assert panel.tree_table.rowCount() > 0
     assert not panel.tree_hint.isVisibleTo(panel)
+
+
+@pytest.mark.parametrize("sort_column", [1, 2])
+def test_a_double_click_loads_the_tree_once(table, monkeypatch, sort_column):
+    """A double-click used to load twice, and with the table sorted by
+    anything but the ID the second load was a different tree."""
+    widget, _panel, _path = table
+    loaded = []
+    monkeypatch.setattr(
+        widget.c, "load_tree",
+        lambda label: loaded.append(label) or f"Loaded tree {label}",
+    )
+    widget.resize(360, 480)
+    widget.show()
+    QApplication.processEvents()
+    widget.table.sortByColumn(sort_column, Qt.SortOrder.DescendingOrder)
+    row = next(r for r in range(widget.table.rowCount())
+               if widget.table.item(r, 1).data(Qt.DisplayRole) == 12)
+    centre = widget.table.visualItemRect(widget.table.item(row, 1)).center()
+    viewport = widget.table.viewport()
+    QTest.mouseClick(viewport, Qt.LeftButton, Qt.NoModifier, centre)
+    QTest.mouseDClick(viewport, Qt.LeftButton, Qt.NoModifier, centre)
+    QApplication.processEvents()
+    assert loaded == [12]

@@ -246,9 +246,11 @@ class SceneWidget(QWidget):
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)  # Done
         header.setSectionResizeMode(1, QHeaderView.Stretch)           # Tree ID
         self.table.setMinimumHeight(150)  # fill the dock's vertical space
-        self.table.cellDoubleClicked.connect(lambda *_: self.on_load_tree())
-        # Enter on a row loads it too, so a tree typed into the filter is
-        # Enter, Enter away.
+        # A double-click and Enter on a row both arrive as itemActivated, so
+        # a tree typed into the filter is Enter, Enter away. Connecting
+        # cellDoubleClicked as well loaded twice on a double-click: the first
+        # load rebuilds this table, and the second then read whichever row
+        # had become current, which could be a different tree.
         self.table.itemActivated.connect(lambda *_: self.on_load_tree())
         self.filter_edit.returnPressed.connect(self._focus_first_row)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
