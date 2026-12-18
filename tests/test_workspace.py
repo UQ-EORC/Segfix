@@ -281,3 +281,46 @@ def test_a_corrupt_cache_reads_as_absent(tmp_path):
     cache = tmp_path / "proj" / workspace.CACHE_DIR / "cloud.ply.voxel.npz"
     cache.write_bytes(b"not an npz")
     assert workspace.cached_array(data, "voxel") is None
+
+
+# -- a project folder from another machine --------------------------------------
+def test_a_moved_project_folder_opens_where_it_now_is(tmp_path):
+    """The manifest names the working copy relative to the folder, so a
+    project copied to another computer finds its cloud in its new place,
+    and keeps its review progress and settings beside it."""
+    source = tmp_path / "plot.ply"
+    source.write_bytes(b"ply\n")
+    first = tmp_path / "machine_a" / "plot"
+    data = workspace.create_workspace(source, first)
+    workspace.remember(data, voxel_size=0.03)
+    (first / "plot.ply.segfix.json").write_text('{"done": [3]}')
+
+    import shutil
+
+    moved = tmp_path / "machine_b" / "plot"
+    shutil.copytree(first, moved)
+    shutil.rmtree(first)
+
+    found = workspace.project_data_file(moved)
+    assert found == moved / "plot.ply" and found.is_file()
+    assert workspace.settings(found) == {"voxel_size": 0.03}
+
+
+def test_a_folder_without_a_manifest_is_not_a_project(tmp_path):
+    with pytest.raises(ValueError, match="isn't a segfix project folder"):
+        workspace.project_data_file(tmp_path)
+
+
+def test_a_project_folder_missing_its_cloud_says_so(tmp_path):
+    source = tmp_path / "plot.ply"
+    source.write_bytes(b"ply\n")
+    data = workspace.create_workspace(source, tmp_path / "proj")
+    data.unlink()
+    with pytest.raises(ValueError, match="working copy, plot.ply, is missing"):
+        workspace.project_data_file(tmp_path / "proj")
+
+
+def test_an_unreadable_manifest_says_so(tmp_path):
+    (tmp_path / workspace.MANIFEST_NAME).write_text("{not json")
+    with pytest.raises(ValueError, match="can't be read"):
+        workspace.project_data_file(tmp_path)

@@ -142,3 +142,58 @@ def test_the_two_ways_to_start_a_project_are_named_alike(config):
             assert button.toolTip(), button.text()
     finally:
         dlg.deleteLater()
+
+
+def test_a_project_folder_from_another_machine_opens(config, monkeypatch):
+    """The recent list only knows this computer's projects; Open Project
+    Folder takes one it has never seen, and opens its working copy."""
+    from qtpy.QtWidgets import QFileDialog
+
+    from segfix import workspace
+
+    source = config / "plot.ply"
+    source.write_bytes(b"ply\n")
+    folder = config / "from_laptop" / "plot"
+    data = workspace.create_workspace(source, folder)
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory",
+                        staticmethod(lambda *a, **k: str(folder)))
+
+    dlg = _dialog()
+    assert dlg.open_folder_btn.toolTip()
+    assert not dlg.open_folder_btn.autoDefault()
+    dlg.open_folder_btn.click()
+
+    assert dlg.result() == QDialog.Accepted
+    assert (dlg.open_path, dlg.registry_path, dlg.kind) == (
+        str(data), str(folder), "workspace")
+
+
+def test_a_folder_that_is_not_a_project_is_refused(config, monkeypatch):
+    from qtpy.QtWidgets import QFileDialog, QMessageBox
+
+    told = []
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory",
+                        staticmethod(lambda *a, **k: str(config)))
+    monkeypatch.setattr(QMessageBox, "critical",
+                        staticmethod(lambda *a, **k: told.append(a[2])))
+
+    dlg = _dialog()
+    try:
+        dlg.open_folder_btn.click()
+        assert dlg.open_path is None and dlg.isVisible()
+        assert "isn't a segfix project folder" in told[-1]
+    finally:
+        dlg.done(QDialog.Rejected)
+
+
+def test_cancelling_the_folder_picker_leaves_the_dialog_open(config, monkeypatch):
+    from qtpy.QtWidgets import QFileDialog
+
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory",
+                        staticmethod(lambda *a, **k: ""))
+    dlg = _dialog()
+    try:
+        dlg.open_folder_btn.click()
+        assert dlg.open_path is None and dlg.isVisible()
+    finally:
+        dlg.done(QDialog.Rejected)

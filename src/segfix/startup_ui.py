@@ -81,7 +81,8 @@ class StartupDialog(QDialog):
             "from a point cloud file - or from a set of per-tree files, "
             "merged into one on the way in. Either way a private copy is "
             "made in a new project folder, and edits are saved to that copy, "
-            "never the original."
+            "never the original. A project folder copied from another "
+            "computer, or on a shared drive, opens with Open Project Folder."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: gray;")
@@ -130,6 +131,17 @@ class StartupDialog(QDialog):
         self.per_tree_btn.clicked.connect(self._new_from_per_tree_files)
         row.addWidget(self.per_tree_btn)
         row.addStretch()
+        # The recent list only knows projects opened on this computer; a
+        # project folder brought from another one, or on a shared drive,
+        # comes in here, and is in the list from then on.
+        self.open_folder_btn = QPushButton("Open Project Folder…")
+        self.open_folder_btn.setToolTip(
+            "Open a project folder this computer hasn't opened yet - copied "
+            "from another machine, or on a shared drive - with its edits, "
+            "Done ticks and settings"
+        )
+        self.open_folder_btn.clicked.connect(self._open_project_folder)
+        row.addWidget(self.open_folder_btn)
         self.open_btn = QPushButton("Open")
         self.open_btn.setToolTip(
             "Reopen the selected project (double-click it, or press Enter)"
@@ -145,8 +157,8 @@ class StartupDialog(QDialog):
         # the top row is already the most recent one. Only the button Enter
         # should press claims autoDefault, or whichever of them last had
         # focus would answer the key instead.
-        for button in (self.new_btn, self.per_tree_btn, self.cancel_btn,
-                       self.update_btn):
+        for button in (self.new_btn, self.per_tree_btn, self.open_folder_btn,
+                       self.cancel_btn, self.update_btn):
             button.setAutoDefault(False)
         has_recent = self.list.count() > 0
         opener = self.open_btn if has_recent else self.new_btn
@@ -283,6 +295,22 @@ class StartupDialog(QDialog):
 
         self.open_path = str(data_path)
         self.registry_path = str(candidate)
+        self.kind = "workspace"
+        self.accept()
+
+    def _open_project_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self, "Choose a project folder", str(Path.home()),
+        )
+        if not folder:
+            return
+        try:
+            data_path = workspace.project_data_file(folder)
+        except ValueError as exc:
+            QMessageBox.critical(self, "Not a project folder", str(exc))
+            return
+        self.open_path = str(data_path)
+        self.registry_path = str(Path(folder))
         self.kind = "workspace"
         self.accept()
 

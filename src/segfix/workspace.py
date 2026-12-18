@@ -61,6 +61,36 @@ def data_file(workspace_dir: str | Path) -> Path:
     return Path(workspace_dir) / manifest["data_file"]
 
 
+def project_data_file(folder: str | Path) -> Path:
+    """The working copy of the project in ``folder``, checked to be there.
+
+    For a project folder this machine has never opened: copied from another
+    computer, or on a shared drive. Everything a project needs lives inside
+    its folder, and the manifest names the working copy relative to it, so
+    the folder can be opened wherever it now is.
+
+    Raises ``ValueError`` with a message for the user when ``folder`` is
+    not a project folder or its working copy is missing.
+    """
+    folder = Path(folder)
+    if not (folder / MANIFEST_NAME).is_file():
+        raise ValueError(
+            f"{folder} isn't a segfix project folder: it has no "
+            f"{MANIFEST_NAME}. Choose the folder New Project made, the one "
+            "holding the working copy of the cloud."
+        )
+    try:
+        path = data_file(folder)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"{folder}/{MANIFEST_NAME} can't be read: {exc}") from exc
+    if not path.is_file():
+        raise ValueError(
+            f"The project's working copy, {path.name}, is missing from "
+            f"{folder}. Copy the whole project folder, not just its manifest."
+        )
+    return path
+
+
 def _copy_with_progress(source: Path, dest: Path, report: ProgressFn | None):
     """``shutil.copyfile`` in blocks, reporting how far through it is.
 

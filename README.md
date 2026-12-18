@@ -121,6 +121,14 @@ Every project opened this way is recorded in `~/.config/segfix/registry.json`
 list next time, most-recently-opened at the top and preselected, each row
 showing how long ago it was last opened.
 
+That list belongs to the computer it's on. To work on a project from another
+machine, copy its whole project folder across (or put it on a shared drive)
+and pick the folder with **Open Project Folder…**. A project keeps
+everything in its folder (the working copy with your edits, the Done ticks,
+and the choices made when it was first opened, such as the global shift,
+downsampling and point classes), so it opens where it now is just as it
+was, and joins the recent list from then on.
+
 The per-point tree ID field is auto-detected (`treeID`, `PredInstance`,
 `label`, …); override with `--label-field NAME` if needed. Labels that can't
 be a real tree ID, negatives (other than the noise marker) and values that
@@ -616,7 +624,7 @@ point of the same tree *and* class.
 | `progress_ui.py` | progress window for the two slow operations, opening and saving |
 | `registry.py` | on-disk list of recently opened files/projects |
 | `workspace.py` | project folders: copy (or decompress `.laz`→`.las`) an imported file, never touch the source |
-| `startup_ui.py` | startup dialog: pick a recent entry or start a new project |
+| `startup_ui.py` | startup dialog: pick a recent entry, open a project folder, or start a new project |
 | `merge.py` | per-tree file sets: filename/CSV → tree ID, and the streamed merge into one project cloud |
 | `multi_import_ui.py` | the per-tree import dialog: which file is which tree |
 | `inventory.py` | field stem maps: CSV → stems, the coordinate fit, candidate ranking, match CSV |
