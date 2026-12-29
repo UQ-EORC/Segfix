@@ -11,8 +11,8 @@ requires-python = ">=3.10,<3.13"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 authors = [
-    {name = "Tim Devereux, The University of Queensland", email = "devereux.tj@gmail.com"},
-    {name = "Josh Rivory, The University of Queensland"},
+    {name = "Tim Devereux"},
+    {name = "Josh Rivory"},
 ]
 keywords = ["lidar", "point-cloud", "segmentation", "forestry", "vispy"]
 classifiers = [
