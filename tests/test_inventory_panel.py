@@ -301,3 +301,157 @@ def test_a_shifted_cloud_is_not_warned_about(panel, monkeypatch):
                         lambda *args, **kw: warned.append(args[2]))
     inventory_ui._warn_if_unshifted(None, p)
     assert warned == []
+
+
+def test_saved_map_restores_to_real_panel_after_external_map_disappears(panel, tmp_path):
+    from types import SimpleNamespace
+    from segfix import inventory_state, inventory_ui
+    p, view = panel
+    path = tmp_path / "plot.ply"
+    original = tmp_path / "stems.csv"
+    original.write_text("id,x,y\nA1,5,10\nA2,8,10\n")
+    p.stem_map_path = str(original)
+    p.set_stem_map(STEMS, SHIFT)
+    catalog = SimpleNamespace(path=str(path), global_shift=None, records={})
+    inventory_ui._persist_snapshot(None, p, catalog)
+    original.unlink()
+    p.set_stem_map([], Alignment())
+    p.stem_map_path = None
+    inventory_ui.restore_stem_map(None, p, catalog)
+    assert p.stems == STEMS
+    assert (p.alignment.dx, p.alignment.dy) == (5., 0.)
+    assert view.stems.visible
+    inventory_ui.clear_stem_map(None, p, catalog)
+    assert not p.stems
+    assert inventory_state.load_snapshot(path, None) is None
+
+
+def test_align_dialog_cloud_shift_is_explicit(panel):
+    from segfix.inventory_ui import AlignDialog
+    p, _ = panel
+    p.set_stem_map(STEMS, SHIFT)
+    dialog = AlignDialog(p, [], cloud_shift=(12., -34., 56.))
+    assert p.alignment.dx == 5.
+    dialog.cloud_shift_btn.click()
+    assert (p.alignment.dx, p.alignment.dy) == (12., -34.)
+    dialog.reject()
+    assert (p.alignment.dx, p.alignment.dy) == (5., 0.)
+
+
+def test_requested_stem_outside_top_eight_is_selected_not_silently_replaced(panel):
+    p, _ = panel
+    stats = p.tree_stats()
+    others = [Stem(f"other{i}", stats.x + i/100, stats.y, stats.dbh, stats.height)
+              for i in range(1, 10)]
+    target = Stem("target", stats.x + 5, stats.y, stats.dbh, stats.height)
+    p.set_stem_map([*others, target], Alignment())
+    assert "target" not in [c.stem.stem_id for c in p._candidates]
+    p.focus_inventory_stem("target")
+    selected = {item.row() for item in p.inventory_table.selectedItems()}
+    assert len(selected) == 1
+    assert p._candidates[selected.pop()].stem.stem_id == "target"
+    p.on_link_stem()
+    assert p.stem_links == {1: "target"}
+
+
+def test_requested_stem_outside_measured_distance_cannot_default_link(panel):
+    p, _ = panel
+    stats = p.tree_stats()
+    p.set_stem_map([Stem("other", stats.x, stats.y), Stem("far", stats.x+50, stats.y)], Alignment())
+    p.focus_inventory_stem("far")
+    assert not p.link_btn.isEnabled()
+    assert "not an eligible measured candidate" in p.inventory_label.text()
+    p.on_link_stem()
+    assert p.stem_links == {}
+    p.inventory_table.selectRow(0)
+    assert p.link_btn.isEnabled()
+
+
+def test_failed_map_replacement_restores_prior_map_and_sidecar(panel, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from segfix import inventory_state, inventory_ui
+    p, _ = panel
+    catalog = SimpleNamespace(path=str(tmp_path / "plot.ply"), global_shift=None, records={})
+    old_csv = tmp_path / "old.csv"
+    p.stem_map_path = str(old_csv)
+    p.set_stem_map(STEMS, SHIFT)
+    assert inventory_ui._persist_snapshot(None, p, catalog)
+    saved = (tmp_path / "plot.ply.segfix.json").read_bytes()
+    new_csv = tmp_path / "new.csv"
+    new_csv.write_text("id,x,y\nnew,10,10\n")
+    monkeypatch.setattr(inventory_ui.QFileDialog, "getOpenFileName", lambda *a: (str(new_csv), ""))
+    monkeypatch.setattr(inventory_ui.AlignDialog, "exec", lambda self: inventory_ui.QDialog.Accepted)
+    monkeypatch.setattr(inventory_ui.QMessageBox, "warning", lambda *a: None)
+    def fail(*args):
+        raise OSError("simulated disk failure")
+    monkeypatch.setattr(inventory_state.os, "replace", fail)
+    inventory_ui.load_stem_map(None, p, catalog)
+    assert p.stems == STEMS and p.stem_map_path == str(old_csv)
+    assert p.alignment.dx == 5.
+    assert (tmp_path / "plot.ply.segfix.json").read_bytes() == saved
+
+
+def test_malformed_progress_does_not_crash_or_overwrite(panel, tmp_path):
+    p, _ = panel
+    sidecar = tmp_path / "plot.ply.segfix.json"
+    for malformed in (b"[]", b"null", b'{"done": 7}', b'{"inventory": []}'):
+        sidecar.write_bytes(malformed)
+        p._load_progress()
+        assert p.done_ids == set() and p.stem_links == {}
+        assert p._save_progress() is None
+        assert sidecar.read_bytes() == malformed
+
+
+def test_link_save_failure_retains_prior_link_and_snapshot(panel, tmp_path, monkeypatch):
+    from segfix import inventory_state
+    p, _ = panel
+    cloud = tmp_path / "plot.ply"
+    p.set_stem_map(STEMS, SHIFT)
+    inventory_state.save_snapshot(cloud, None, "stems.csv", STEMS, SHIFT)
+    sidecar = tmp_path / "plot.ply.segfix.json"
+    original = sidecar.read_bytes()
+    def fail(*args):
+        raise OSError("simulated disk failure")
+    monkeypatch.setattr(inventory_state.os, "replace", fail)
+    p.inventory_table.selectRow(0)
+    p.on_link_stem()
+    assert p.stem_links == {}
+    assert sidecar.read_bytes() == original
+
+
+def test_done_next_does_not_advance_if_atomic_review_save_fails(panel, tmp_path, monkeypatch):
+    from segfix import inventory_state
+    p, _ = panel
+    original = p.current
+    inventory_state.save_snapshot(tmp_path / "plot.ply", None, "stems.csv", STEMS, SHIFT)
+    sidecar = tmp_path / "plot.ply.segfix.json"
+    before = sidecar.read_bytes()
+    def fail(*args):
+        raise OSError("simulated disk failure")
+    monkeypatch.setattr(inventory_state.os, "replace", fail)
+    p.on_done_next()
+    assert p.current == original and original not in p.done_ids
+    assert sidecar.read_bytes() == before
+    assert p.mark_done(original, True) is None
+
+
+def test_export_requires_confirmation_and_omits_orphaned_manual_links(panel, tmp_path, monkeypatch):
+    import csv
+    from segfix import inventory_ui
+    from types import SimpleNamespace
+    p, _ = panel
+    p.set_stem_map(STEMS, SHIFT)
+    p.stem_links = {1: "missing", 2: "A2"}
+    catalog = SimpleNamespace(records={1: SimpleNamespace(bbox=([0.,0.,0.],[2.,2.,2.]),centroid=[10.,10.,1.]),
+                                       2: SimpleNamespace(bbox=([0.,0.,0.],[2.,2.,2.]),centroid=[13.,10.,1.])})
+    monkeypatch.setattr(inventory_ui.QMessageBox, "question", lambda *a: inventory_ui.QMessageBox.Cancel)
+    monkeypatch.setattr(inventory_ui.QFileDialog,"getSaveFileName",lambda *a: pytest.fail("must not export without confirmation"))
+    inventory_ui.export_matches(None,p,catalog)
+    out = tmp_path / "matches.csv"
+    monkeypatch.setattr(inventory_ui.QMessageBox, "question", lambda *a: inventory_ui.QMessageBox.Yes)
+    monkeypatch.setattr(inventory_ui.QFileDialog,"getSaveFileName",lambda *a: (str(out), ""))
+    inventory_ui.export_matches(None,p,catalog)
+    with out.open() as f:
+        rows = list(csv.DictReader(line for line in f if not line.startswith("#")))
+    assert [(r["tree_id"], r["stem_id"], r["matched_by"]) for r in rows] == [("2", "A2", "manual")]
+    assert p.stem_links == {1: "missing", 2: "A2"}

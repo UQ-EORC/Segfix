@@ -26,7 +26,6 @@ Docked at the top of the right-hand panel, directly above that editing panel
 
 from __future__ import annotations
 
-import json
 import os
 
 import numpy as np
@@ -43,12 +42,13 @@ from qtpy.QtWidgets import (
     QMenu,
     QProgressBar,
     QTableWidget,
+    QTabWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from . import theme
+from . import inventory, inventory_state, theme
 from .treecatalog import Catalog
 from .viewer import batched, busy, colors_for_labels
 
@@ -64,17 +64,13 @@ def update_done(cloud_path: str, tree_id: int, done: bool) -> str | None:
     writes it the same way (see ``SegFixWidget._save_progress``).
     """
     path = f"{cloud_path}.segfix.json"
-    saved = {}
     try:
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                saved = json.load(f)
-        done_ids = {int(t) for t in saved.get("done", [])}
+        saved = inventory_state.read_progress(path)
+        done_ids, _ = inventory_state.progress_fields(saved)
         (done_ids.add if done else done_ids.discard)(int(tree_id))
         saved["done"] = sorted(done_ids)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(saved, f)
-    except (OSError, ValueError):
+        inventory_state.write_progress(path, saved)
+    except (OSError, ValueError, TypeError):
         return None
     return path
 
@@ -87,10 +83,9 @@ def read_done(cloud_path: str) -> set[int]:
     if not os.path.exists(path):
         return set()
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return {int(t) for t in data.get("done", [])}
-    except (OSError, ValueError):
+        done_ids, _ = inventory_state.progress_fields(inventory_state.read_progress(path))
+        return done_ids
+    except (OSError, ValueError, TypeError):
         return set()
 
 
@@ -262,12 +257,28 @@ class SceneWidget(QWidget):
         #: the sidecar is written here instead.
         self.on_mark_done = None
 
-        layout.addWidget(self.trees_box)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.trees_box, "All Trees")
+        layout.addWidget(self.tabs)
+        self.stems_widget = None
 
-        controller.on_saved = self._populate
+        controller.on_saved = self.refresh
         # re-tint the "done" rows when the colour theme changes (also runs
         # _populate once now)
         theme.subscribe(lambda _mode: self._populate())
+
+    def bind_inventory(self, panel) -> None:
+        """Wire the stem-first queue to the existing editing panel."""
+        self.stems_widget = StemQueue(self.c, panel, self._read_done, self.refresh)
+        self.tabs.addTab(self.stems_widget, "All Stems")
+        self.tabs.currentChanged.connect(lambda _index: self._refresh_stems())
+        panel.on_inventory_changed = self._refresh_stems
+        self._refresh_stems()
+
+    def _refresh_stems(self) -> None:
+        if self.stems_widget is None or self.tabs.currentWidget() is not self.stems_widget:
+            return
+        self.stems_widget.refresh()
 
     def _read_done(self) -> set[int]:
         """Reuse SegFixWidget's own progress sidecar (keyed by source path,
@@ -382,18 +393,21 @@ class SceneWidget(QWidget):
 
     def set_done(self, label: int, done: bool) -> None:
         """Mark a tree done or not from this table."""
-        saved = self.on_mark_done(label, done) if self.on_mark_done else None
-        if saved is None:
-            update_done(self.c.catalog.path, label, done)
-            self.c.view.status = (
-                f"Tree {label} marked {'done' if done else 'not done'}"
-            )
-        self._populate()
+        # Use the panel if it knows the project's progress path; otherwise
+        # the initial tree table owns the one sidecar write. A failed panel
+        # save is not a signal to try a second writer or claim success.
+        if self.on_mark_done and (self.c.seg.cloud.source_path or self.c.seg.save_path):
+            self.on_mark_done(label, done)
+        else:
+            saved = update_done(self.c.catalog.path, label, done)
+            self.c.view.status = (f"Tree {label} marked {'done' if done else 'not done'}"
+                                  if saved else f"Could not save review for tree {label}; mark unchanged")
+        self.refresh()
 
     def refresh(self) -> None:
-        """Re-read done-state and point counts; call after external changes
-        (e.g. the shared segfix panel marking a tree done)."""
+        """Re-read done-state, point counts, and current stem links."""
         self._populate()
+        self._refresh_stems()
 
     def _selected_label(self) -> int | None:
         row = self.table.currentRow()
@@ -416,3 +430,149 @@ class SceneWidget(QWidget):
             # left. That's a stale selection, not a crash-worthy error.
             self.c.view.status = f"Tree {label} no longer has any points"
         self._populate()
+
+
+class StemQueue(QWidget):
+    """Inventory-first navigation; candidates are provisional, never links."""
+
+    def __init__(self, controller, panel, read_done, on_loaded):
+        super().__init__()
+        self.c, self.panel, self.read_done = controller, panel, read_done
+        self.on_loaded = on_loaded
+        layout = QVBoxLayout(self)
+        self.summary = QLabel("Load a stem map in the Inventory menu first.")
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("Find stem ID or species…")
+        self.filter.setClearButtonEnabled(True)
+        self.filter.textChanged.connect(lambda _: self.refresh())
+        layout.addWidget(self.filter)
+        self.stems = self._table(["Stem ID", "Linked tree", "Review"])
+        self.stems.itemSelectionChanged.connect(self._show_candidates)
+        self.stems.itemActivated.connect(lambda *_: self._load_first())
+        layout.addWidget(self.stems)
+        self.explanation = QLabel("Select a stem to inspect candidate trees. Ranking uses catalog position and height; DBH is measured after loading.")
+        self.explanation.setWordWrap(True)
+        layout.addWidget(self.explanation)
+        self.matches = self._table(["Tree ID", "Distance", "Score"])
+        self.matches.itemActivated.connect(lambda item: self._load(item.data(Qt.UserRole)))
+        layout.addWidget(self.matches)
+
+    @staticmethod
+    def _table(columns):
+        table = QTableWidget(0, len(columns))
+        table.setHorizontalHeaderLabels(columns)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.setMinimumHeight(100)
+        return table
+
+    def _selected_stem_index(self):
+        items = self.stems.selectedItems()
+        return None if not items else items[0].data(Qt.UserRole)
+
+    def refresh(self):
+        items = self.stems.selectedItems()
+        selected = items[0].data(Qt.UserRole + 1) if items else None
+        done = self.read_done()
+        links = {}
+        for tree_id, stem_id in self.panel.stem_links.items():
+            links.setdefault(stem_id, []).append(tree_id)
+        counts = {}
+        for stem in self.panel.stems:
+            counts[stem.stem_id] = counts.get(stem.stem_id, 0) + 1
+        query = self.filter.text().strip().casefold()
+        rows = [(i, stem) for i, stem in enumerate(self.panel.stems)
+                if query in stem.label.casefold()]
+        self.stems.blockSignals(True)
+        self.stems.clearContents()
+        self.stems.setRowCount(len(rows))
+        self.stems.clearSelection()
+        for row, (index, stem) in enumerate(rows):
+            linked = links.get(stem.stem_id, [])
+            if counts[stem.stem_id] > 1 or len(linked) > 1:
+                status = "Ambiguous ID/link"
+            elif linked and linked[0] not in self.c.catalog.records:
+                status = "Missing linked tree"
+            elif linked:
+                status = "Done" if linked[0] in done else "To review"
+            else:
+                status = "Unlinked"
+            fields = (stem.label, ", ".join(str(t) for t in linked) or "—", status)
+            for col, value in enumerate(fields):
+                item = QTableWidgetItem(value)
+                item.setData(Qt.UserRole, index)
+                item.setData(Qt.UserRole + 1, stem.stem_id)
+                self.stems.setItem(row, col, item)
+            if stem.stem_id == selected and counts[stem.stem_id] == 1:
+                self.stems.selectRow(row)
+        self.stems.blockSignals(False)
+        self.summary.setText(
+            f"{len(rows)} of {len(self.panel.stems)} stems · double-click to inspect the best candidate"
+            if self.panel.stems else "Load a stem map in the Inventory menu first."
+        )
+        self._show_candidates()
+
+    def _show_candidates(self):
+        self.matches.setRowCount(0)
+        index = self._selected_stem_index()
+        if index is None or not 0 <= index < len(self.panel.stems):
+            self.explanation.setText("Select a stem to inspect candidate trees.")
+            return
+        stem = self.panel.stems[index]
+        records = self.c.catalog.records
+        linked = [t for t, sid in self.panel.stem_links.items() if sid == stem.stem_id]
+        if sum(s.stem_id == stem.stem_id for s in self.panel.stems) != 1 or len(linked) > 1:
+            self.explanation.setText("Ambiguous stem ID or manual links; correct these before navigating.")
+            return
+        if linked:
+            if linked[0] not in records:
+                self.explanation.setText("The manually linked tree is missing. Resolve its link before choosing another tree.")
+                return
+            ranked = [(linked[0], "Manual link", "—")]
+        else:
+            # Use the existing tolerance/score, but box-derived statistics do
+            # not include a reliable stem DBH; this is a navigation aid only.
+            available = []
+            for stats in inventory.stats_from_records(records):
+                if stats.tree_id in self.panel.stem_links:
+                    continue
+                match = inventory.candidates(stats, [stem], self.panel.alignment)
+                if match:
+                    available.append((match[0].score, stats.tree_id, match[0].distance))
+            available.sort()
+            ranked = [(tid, f"{distance:.1f} m", f"{score:.2f}")
+                      for score, tid, distance in available[:8]]
+        self.explanation.setText(
+            "Select/double-click a candidate to load it with neighbours; no match is recorded automatically. Position and height are provisional until inspecting the actual points."
+            if ranked else "No available tree candidate within the existing distance limit. Check alignment or inspect All Trees."
+        )
+        self.matches.setRowCount(len(ranked))
+        for row, fields in enumerate(ranked):
+            for col, value in enumerate(fields):
+                item = QTableWidgetItem(str(value))
+                item.setData(Qt.UserRole, fields[0])
+                self.matches.setItem(row, col, item)
+
+    def _load_first(self):
+        item = self.matches.item(0, 0)
+        if item is not None:
+            self._load(item.data(Qt.UserRole))
+
+    def _load(self, tree_id):
+        if tree_id is None:
+            return
+        index = self._selected_stem_index()
+        if index is None or not 0 <= index < len(self.panel.stems):
+            return
+        requested = self.panel.stems[index].stem_id
+        busy(self.c.view, f"Loading tree {tree_id}…")
+        try:
+            self.c.view.status = self.c.load_tree(tree_id)
+            self.panel.focus_inventory_stem(requested)
+        except ValueError:
+            self.c.view.status = f"Tree {tree_id} no longer has any points"
+        self.on_loaded()
