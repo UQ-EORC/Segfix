@@ -28,7 +28,6 @@ N to split a new tree off, U/X to unassign or trash.
 
 from __future__ import annotations
 
-import json
 import os
 import threading
 import time
@@ -611,6 +610,7 @@ class SegFixWidget(QWidget):
         # mirrors done-state from the same sidecar file) refreshes the moment
         # a tree is marked done here, instead of waiting for the next save.
         self.on_done_changed = None
+        self.on_inventory_changed = None
         # Optional fn()->None: set by the app to open the class set-up
         # dialog (which needs the file, not just the loaded cloud).
         self.on_setup_classes = None
@@ -1590,23 +1590,29 @@ class SegFixWidget(QWidget):
         #: Where the loaded stem map came from, for the export's default name.
         self.stem_map_path: str | None = None
         self._candidates: list = []
+        self._requested_stem_id = None
         self._stem_geometry = None
 
     def set_stem_map(self, stems, alignment=None) -> None:
         """Show a loaded stem map: draw it, and rank it for the current tree."""
         self.stems = list(stems)
+        self._requested_stem_id = None
         if alignment is not None:
             self.alignment = alignment
         self.inventory_box.setVisible(bool(self.stems))
         self._stem_geometry = None
         self._draw_stems()
         self._refresh_candidates()
+        if self.on_inventory_changed is not None:
+            self.on_inventory_changed()
 
     def set_alignment(self, alignment) -> None:
         self.alignment = alignment
         self._stem_geometry = None
         self._draw_stems()
         self._refresh_candidates()
+        # The modal alignment dialog refreshes the plot-wide queue once it
+        # accepts/cancels, rather than on every spinbox movement.
 
     def _ground_z(self) -> float:
         """Where to stand the drawn stems: the loaded cloud's floor.
@@ -1657,21 +1663,60 @@ class SegFixWidget(QWidget):
             self.c.view.coords, self.c.cloud.labels, tree_id
         )
 
+    def focus_inventory_stem(self, stem_id) -> None:
+        """Focus the requested field stem after stem-first navigation."""
+        self._requested_stem_id = stem_id
+        self._refresh_candidates()
+
     def _refresh_candidates(self) -> None:
         """Re-rank the stem map against the tree under review."""
         if not self.stems:
+            self._candidates = []
+            self.inventory_table.setRowCount(0)
+            self.link_btn.setEnabled(False)
             return
         stats = self.tree_stats()
         self._candidates = []
+        requested = self._requested_stem_id
+        target_row = None
         if stats is not None:
+            excluded = {stem_id for tree, stem_id in self.stem_links.items()
+                        if tree != self.current}
+            # A map originally containing duplicate field IDs cannot be
+            # safely linked; imported maps reject this, but protect callers
+            # setting a map directly too.
+            counts = {}
+            for stem in self.stems:
+                counts[stem.stem_id] = counts.get(stem.stem_id, 0) + 1
+            excluded.update(sid for sid, count in counts.items() if count != 1)
             self._candidates = inventory.candidates(
-                stats, self.stems, self.alignment,
-                exclude={
-                    stem_id for tree, stem_id in self.stem_links.items()
-                    if tree != self.current
-                },
+                stats, self.stems, self.alignment, exclude=excluded,
             )
+            if requested is not None:
+                target_row = next((i for i, c in enumerate(self._candidates)
+                                   if c.stem.stem_id == requested), None)
+                if target_row is None:
+                    target = [s for s in self.stems if s.stem_id == requested]
+                    extra = inventory.candidates(stats, target, self.alignment,
+                                                 exclude=excluded, limit=1)
+                    if extra:
+                        target_row = len(self._candidates)
+                        self._candidates.extend(extra)
+        table = self.inventory_table
+        table.blockSignals(True)
+        if requested is not None:
+            table.clearSelection()
         self._fill_candidate_table(stats)
+        table.blockSignals(False)
+        if requested is not None:
+            if target_row is None:
+                self.inventory_label.setText(self.inventory_label.text() +
+                    f" — requested stem {requested} is not an eligible measured candidate. Select another explicitly.")
+                self.link_btn.setEnabled(False)
+                self._highlight_stem = None
+                self._draw_stems()
+            else:
+                table.selectRow(target_row)
 
     def _fill_candidate_table(self, stats) -> None:
         table = self.inventory_table
@@ -1713,7 +1758,10 @@ class SegFixWidget(QWidget):
         rows = {i.row() for i in self.inventory_table.selectedIndexes()}
         if not rows:
             return
+        if min(rows) >= len(self._candidates):
+            return
         candidate = self._candidates[min(rows)]
+        self.link_btn.setEnabled(True)
         self._highlight_stem = candidate.stem.stem_id
         self._draw_stems()
 
@@ -1722,30 +1770,46 @@ class SegFixWidget(QWidget):
         if self.current is None or not self._candidates:
             return
         rows = {i.row() for i in self.inventory_table.selectedIndexes()}
+        if self._requested_stem_id is not None and not rows:
+            return
         candidate = self._candidates[min(rows) if rows else 0]
+        previous_links = dict(self.stem_links)
         # One stem belongs to one tree: linking it here takes it off whatever
         # it was linked to, rather than leaving the plot double-counted.
         for tree_id, stem_id in list(self.stem_links.items()):
             if stem_id == candidate.stem.stem_id:
                 del self.stem_links[tree_id]
         self.stem_links[self.current] = candidate.stem.stem_id
-        self._save_progress()
+        if self._save_progress() is None and self._progress_path():
+            self.stem_links = previous_links
+            self._refresh_candidates()
+            self._draw_stems()
+            return
         self._refresh_candidates()
         # The link is the state now, so the stem goes green rather than
         # staying lit as "the row I am looking at".
         self._highlight_stem = None
         self._draw_stems()
+        if self.on_inventory_changed is not None:
+            self.on_inventory_changed()
         self.c.view.status = (
             f"Tree {self.current} matched to stem {candidate.stem.stem_id} "
             f"({candidate.distance:.1f} m away, score {candidate.score:.2f})"
         )
 
     def on_unlink_stem(self) -> None:
+        previous_links = dict(self.stem_links)
         if self.stem_links.pop(self.current, None) is None:
             return
-        self._save_progress()
+        if self._save_progress() is None and self._progress_path():
+            self.stem_links = previous_links
+            self._refresh_candidates()
+            self._draw_stems()
+            return
         self._refresh_candidates()
         self._draw_stems()
+        if self.on_inventory_changed is not None:
+            self.on_inventory_changed()
         self.c.view.status = f"Tree {self.current} unmatched"
 
     def _build_cluster_gap_popover(self) -> None:
@@ -2095,6 +2159,7 @@ class SegFixWidget(QWidget):
         # again. _refresh_tree_table -> _sync_current selects its row from
         # here, once the table it has to select in exists.
         self.current = self.c.focus_label
+        self._requested_stem_id = None
         self.hidden_ids = set()
         # A slab computed for the previous cloud's coordinate space doesn't
         # carry over; turn the tool off and recompute its range for this one.
@@ -2114,6 +2179,15 @@ class SegFixWidget(QWidget):
             self._apply_transparency()
         self._update_info()
         self._update_selection()
+        # The restored stem map uses the selected scene's ground height and
+        # measured tree, not cached geometry from the preceding scene.
+        if self.stems:
+            self._stem_geometry = None
+            self._highlight_stem = None
+            self._refresh_candidates()
+            self._draw_stems()
+        if self.on_inventory_changed is not None:
+            self.on_inventory_changed()
         # Keep the selection readout live as the lasso changes it.
         self.c.view.on_selection_changed = self._update_selection
 
@@ -2229,6 +2303,7 @@ class SegFixWidget(QWidget):
         # a different set now.
         self._sync_view_toggles()
         if changed and self.stems:
+            self._requested_stem_id = None
             self._highlight_stem = None
             self._refresh_candidates()
             self._draw_stems()
@@ -2267,7 +2342,8 @@ class SegFixWidget(QWidget):
             return
         start = -1
         if self.current is not None:
-            self._mark_done(self.current, True)
+            if not self._mark_done(self.current, True):
+                return
             start = self._row_of(self.current)
         nxt = self._next_pending(start if start is not None else -1)
         if nxt is None:
@@ -2337,8 +2413,7 @@ class SegFixWidget(QWidget):
         """
         if not self._progress_path():
             return None
-        self._mark_done(tid, done)
-        return self._progress_path()
+        return self._progress_path() if self._mark_done(tid, done) else None
 
     def _fly_to(self, tid: int) -> None:
         """Centre the camera on the tree and zoom to roughly fit it."""
@@ -2749,26 +2824,34 @@ class SegFixWidget(QWidget):
         refresh_view(self.c.view, self.c.cloud, self.c.faded_ids,
                      class_colours=self.c.class_colours())
 
-    def _mark_done(self, tid: int, done: bool) -> None:
+    def _mark_done(self, tid: int, done: bool) -> bool:
+        previous = set(self.done_ids)
         if done:
             self.done_ids.add(tid)
         else:
             self.done_ids.discard(tid)
+        path = self._save_progress()
+        failed = path is None and self._progress_path() is not None
+        if failed:
+            self.done_ids = previous
         row = self._row_of(tid)
         if row is not None:
             self._table_updating = True  # styling sets data; don't re-enter
-            state = Qt.Checked if done else Qt.Unchecked
-            self.tree_table.item(row, 0).setCheckState(state)
-            self._style_done_row(row, done)
+            is_done = tid in self.done_ids
+            self.tree_table.item(row, 0).setCheckState(Qt.Checked if is_done else Qt.Unchecked)
+            self._style_done_row(row, is_done)
             self._table_updating = False
         self._update_done_title()
-        path = self._save_progress()
         if self.on_done_changed is not None:
             self.on_done_changed()
+        if failed:
+            self.c.view.status = f"Could not save review for tree {tid}; mark unchanged"
+            return False
         self.c.view.status = (
             f"Tree {tid} marked {'done' if done else 'not done'}"
-            + (f" - saved to {os.path.basename(path)}" if path else "")
+            + (f" - saved to {os.path.basename(path)}" if path else " (session only)")
         )
+        return True
 
     def _style_done_row(self, row: int, done: bool) -> None:
         brush = QBrush(theme.done_row_bg()) if done else QBrush()
@@ -2793,21 +2876,17 @@ class SegFixWidget(QWidget):
         src = self.c.cloud.source_path or self.c.save_path
         return f"{src}.segfix.json" if src else None
 
-    def _load_progress(self) -> None:
-        """Restore the done-tree set from the sidecar file, if present."""
+    def _load_progress(self, path=None) -> None:
+        """Restore the done-tree set and links from the progress sidecar."""
         self.done_ids = set()
-        path = self._progress_path()
+        self.stem_links = {}
+        path = path or self._progress_path()
         if not path or not os.path.exists(path):
             return
         try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-            self.done_ids = {int(t) for t in data.get("done", [])}
-            self.stem_links = {
-                int(tree): str(stem)
-                for tree, stem in dict(data.get("inventory", {})).items()
-            }
-        except (OSError, ValueError) as exc:
+            from .inventory_state import read_progress, progress_fields
+            self.done_ids, self.stem_links = progress_fields(read_progress(path))
+        except (OSError, ValueError, TypeError) as exc:
             self.c.view.status = f"Could not read progress file: {exc}"
 
     def _save_progress(self) -> str | None:
@@ -2819,17 +2898,15 @@ class SegFixWidget(QWidget):
             # Merged, not overwritten: the sidecar also carries the inventory
             # links, and a later key written by another part of segfix should
             # survive a plain Done click.
-            saved = {}
-            if os.path.exists(path):
-                with open(path, encoding="utf-8") as f:
-                    saved = json.load(f)
+            from .inventory_state import read_progress, progress_fields, write_progress
+            saved = read_progress(path)
+            progress_fields(saved)
             saved["done"] = sorted(self.done_ids)
             saved["inventory"] = {
                 str(tree): stem for tree, stem in sorted(self.stem_links.items())
             }
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(saved, f)
-        except (OSError, ValueError) as exc:  # unreadable, or corrupt JSON
+            write_progress(path, saved)
+        except (OSError, ValueError, TypeError) as exc:  # unreadable, or corrupt JSON
             self.c.view.status = f"Could not save progress: {exc}"
             return None
         return path

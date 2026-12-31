@@ -189,3 +189,85 @@ def test_a_double_click_loads_the_tree_once(table, monkeypatch, sort_column):
     QTest.mouseDClick(viewport, Qt.LeftButton, Qt.NoModifier, centre)
     QApplication.processEvents()
     assert loaded == [12]
+
+
+def test_stem_queue_loads_actual_tree_without_linking(table):
+    from segfix.inventory import Stem, Alignment, stats_from_records
+    widget, panel, path = table
+    widget.bind_inventory(panel)
+    widget.tabs.setCurrentIndex(1)
+    stats = stats_from_records(widget.c.catalog.records)
+    first = next(s for s in stats if s.tree_id == 12)
+    panel.set_stem_map([Stem("target", first.x, first.y, height=first.height),
+                        Stem("far", 50000., 50000.)], Alignment())
+    queue = widget.stems_widget
+    assert queue.stems.rowCount() == 2
+    queue.stems.selectRow(0)
+    assert queue.matches.item(0, 0).data(Qt.UserRole) == 12
+    queue.stems.itemActivated.emit(queue.stems.item(0, 0))
+    assert widget.c.current_label == 12
+    assert panel.current == 12
+    assert not panel.stem_links
+    assert json.loads((path.parent / "plot.ply.segfix.json").read_text()) == {"done": [2]}
+    queue.filter.setText("far")
+    queue.stems.selectRow(0)
+    assert queue.matches.rowCount() == 0
+    assert "No available" in queue.explanation.text()
+
+
+def test_stem_queue_manual_link_excludes_other_linked_trees(table):
+    from segfix.inventory import Stem, Alignment
+    widget, panel, _ = table
+    widget.bind_inventory(panel)
+    widget.tabs.setCurrentIndex(1)
+    panel.stem_links = {2: "known", 1: "elsewhere"}
+    panel.set_stem_map([Stem("known", 999., 999.), Stem("free", 2., 2.)], Alignment())
+    queue = widget.stems_widget
+    queue.stems.selectRow(0)
+    assert queue.matches.rowCount() == 1
+    assert queue.matches.item(0, 0).data(Qt.UserRole) == 2
+    assert queue.stems.item(0, 2).text() == "Done"
+    queue.stems.selectRow(1)
+    assert not ({1,2} & {queue.matches.item(i, 0).data(Qt.UserRole) for i in range(queue.matches.rowCount())})
+
+
+def test_stem_queue_duplicate_ids_never_auto_navigate(table):
+    from segfix.inventory import Stem, Alignment
+    widget, panel, _ = table
+    widget.bind_inventory(panel)
+    widget.tabs.setCurrentIndex(1)
+    panel.set_stem_map([Stem("same", 1., 1.), Stem("same", 2., 2.)], Alignment())
+    queue = widget.stems_widget
+    queue.stems.selectRow(0)
+    assert queue.matches.rowCount() == 0
+    assert "Ambiguous" in queue.explanation.text()
+
+
+def test_whole_plot_done_writer_preserves_snapshot_atomically(table, monkeypatch):
+    from segfix import inventory, inventory_state
+    widget, _panel, path = table
+    inventory_state.save_snapshot(path, None, "stems.csv", [inventory.Stem("A",1.,2.)], inventory.Alignment())
+    sidecar = path.parent / "plot.ply.segfix.json"
+    assert scene_ui.update_done(str(path), 12, True)
+    assert json.loads(sidecar.read_text())["done"] == [2,12]
+    assert inventory_state.load_snapshot(path, None)[1][0].stem_id == "A"
+    before = sidecar.read_bytes()
+    def fail(*args):
+        raise OSError("simulated disk failure")
+    monkeypatch.setattr(inventory_state.os, "replace", fail)
+    assert scene_ui.update_done(str(path), 1, True) is None
+    assert sidecar.read_bytes() == before
+
+
+def test_table_does_not_retry_or_claim_done_when_panel_save_fails(table, monkeypatch):
+    from segfix import inventory_state
+    widget, panel, path = table
+    widget.c.load_tree(1)
+    attempts = []
+    def fail(*args):
+        attempts.append(1)
+        raise OSError("simulated disk failure")
+    monkeypatch.setattr(inventory_state.os, "replace", fail)
+    widget.set_done(1, True)
+    assert attempts == [1]
+    assert 1 not in panel.done_ids and widget._read_done() == {2}

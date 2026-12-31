@@ -730,7 +730,7 @@ def _build_menus(win, panel, catalog=None, scene=None,
     )
     clear_stems_act = inv_menu.addAction("Clear Stem Map")
     clear_stems_act.triggered.connect(
-        lambda: inventory_ui.clear_stem_map(win, panel)
+        lambda: inventory_ui.clear_stem_map(win, panel, catalog)
     )
 
     pref_menu = bar.addMenu("&Preferences")
@@ -1110,6 +1110,10 @@ def _run_scene(args) -> int:
     scene_panel = SceneWidget(scene_ctrl)
     panel.on_done_changed = scene_panel.refresh
     scene_panel.on_mark_done = panel.mark_done
+    # The plot inventory queue is usable before any individual tree is loaded.
+    panel.c.save_path = catalog.path
+    panel._load_progress(f"{catalog.path}.segfix.json")
+    scene_panel.bind_inventory(panel)
 
     top_dock = _bare_dock(panel.top_bar, "view")
     win.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, top_dock)
@@ -1149,6 +1153,9 @@ def _run_scene(args) -> int:
     )
     if class_problem:
         view.status = f"No point classes: {class_problem[0]}"
+    from . import inventory_ui
+
+    inventory_ui.restore_stem_map(win, panel, catalog)
     return app.exec()
 
 

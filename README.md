@@ -264,7 +264,29 @@ the shift from the *pattern* of stems (every stem-to-tree offset votes, and
 the winning one is refined), which survives the trees that only one of the
 two has, and a plot-local map against a UTM cloud is just a large shift. The
 dialog reports it in metres ("10 stems within reach · median 0.74 m"), and X
-and Y can be nudged by hand with the cylinders moving as you type.
+and Y can be nudged by hand with the cylinders moving as you type. If the
+stem map uses the original cloud CRS, choose **Use cloud shift** to apply
+the point cloud's saved XY translation, then inspect the fit before accepting.
+
+The accepted map is saved as a snapshot of parsed measurements and XY
+alignment in the project's progress sidecar, so reopening restores that
+same data without rereading a potentially changed or moved external CSV.
+If the cloud's coordinate shift has changed, reload and align explicitly.
+**Clear Stem Map** removes the stored snapshot but keeps review marks and
+manual links; load the map again to use those links.
+
+**All Stems.** Switch the list above the editing panel to **All Stems** to
+work in field inventory order. Search by stem ID or species and see the
+manual link and its review mark. Select a stem to list available nearby
+candidate tree IDs (catalog position and height, without measured DBH).
+Double-click the stem to inspect its highest-ranked candidate, or activate
+another candidate row to load that tree with its neighbours. Existing
+manual links take priority; trees linked elsewhere are not proposed. No
+candidate is automatically linked or marked done. Review and link it in
+the lower Inventory match table as usual. When a manual link refers to a
+missing tree/stem or is ambiguous, the match export asks whether to omit
+it; neither its tree nor stem is automatically reassigned, and the saved
+link remains unchanged.
 
 **Candidates.** For the tree under review, the **Inventory match** table
 ranks stems by position, height *and* DBH together, best first. Position
